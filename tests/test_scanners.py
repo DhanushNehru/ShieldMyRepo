@@ -187,3 +187,179 @@ def test_scanner_base_initializes_scanned_files_count(tmp_path):
     scanner.scan(str(tmp_path))
     
     assert scanner._scanned_files_count > 0
+
+
+def test_github_actions_scanner_allows_sha_pinned_docker_actions(tmp_path):
+    """SHA-pinned docker:// actions and SHA-pinned GitHub actions pass."""
+    from shieldmyrepo.scanners.github_actions import GitHubActionsScanner
+
+    sha256_digest = "a1b2c3d4" * 8
+    sha512_digest = "0123456789abcdef" * 8
+    git_sha = "1234567890abcdef" * 2 + "12345678"
+
+    workflows_dir = tmp_path / ".github" / "workflows"
+    workflows_dir.mkdir(parents=True)
+    workflow = workflows_dir / "ci.yml"
+    workflow.write_text(
+        "name: CI\n"
+        "on: [push]\n"
+        "permissions: read-all\n"
+        "jobs:\n"
+        "  build:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        f"      - uses: docker://alpine@sha256:{sha256_digest}\n"
+        "      - name: Registry with tag and digest\n"
+        f"        uses: docker://ghcr.io/org/image:1.2.3"
+        f"@sha256:{sha256_digest}\n"
+        f"      - uses: docker://registry:5000/org/image"
+        f"@sha256:{sha256_digest}\n"
+        f"      - uses: docker://registry:5000/org/image:1.0"
+        f"@sha256:{sha256_digest} # pinned\n"
+        f'      - uses: "docker://alpine@sha256:{sha256_digest}"\n'
+        f"      - uses: 'docker://ghcr.io/org/image:latest"
+        f"@sha256:{sha256_digest}' # quoted\n"
+        f"      - uses: docker://alpine@sha512:{sha512_digest}\n"
+        f"      - uses: actions/checkout@{git_sha}\n"
+        f'      - uses: "actions/setup-python@{git_sha}" # quoted sha\n'
+        "      - uses: ./local-action\n"
+        "      # - uses: docker://alpine:latest\n"
+        "      - run: 'echo \"uses: docker://alpine:latest\"'\n",
+        encoding="utf-8",
+    )
+
+    scanner = GitHubActionsScanner()
+    findings = scanner.scan(str(tmp_path))
+
+    assert scanner._scanned_files_count == 1
+    assert findings == []
+
+
+def test_github_actions_scanner_flags_unpinned_docker_actions(tmp_path):
+    """Unpinned docker:// actions (tags, :latest, bare images) are flagged."""
+    from shieldmyrepo.scanner_registry import Severity
+    from shieldmyrepo.scanners.github_actions import GitHubActionsScanner
+
+    workflows_dir = tmp_path / ".github" / "workflows"
+    workflows_dir.mkdir(parents=True)
+    workflow = workflows_dir / "docker.yml"
+    workflow.write_text(
+        "name: Docker Actions\n"
+        "on: [push]\n"
+        "permissions: read-all\n"
+        "jobs:\n"
+        "  run:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: docker://alpine:latest\n"
+        "      - uses: docker://ghcr.io/org/image:1.0\n"
+        "      - uses: docker://alpine\n"
+        "      - uses: docker://registry:5000/org/image\n"
+        '      - uses: "docker://alpine:latest" # quoted\n'
+        "      - uses: 'docker://alpine:3.19'\n",
+        encoding="utf-8",
+    )
+
+    scanner = GitHubActionsScanner()
+    findings = scanner.scan(str(tmp_path))
+
+    expected_refs = [
+        ("docker://alpine:latest", 8),
+        ("docker://ghcr.io/org/image:1.0", 9),
+        ("docker://alpine", 10),
+        ("docker://registry:5000/org/image", 11),
+        ("docker://alpine:latest", 12),
+        ("docker://alpine:3.19", 13),
+    ]
+    assert len(findings) == len(expected_refs)
+    for finding, (expected_ref, expected_line) in zip(findings, expected_refs):
+        assert finding.severity == Severity.MEDIUM
+        assert finding.line == expected_line
+        assert finding.message == f"Unpinned action: {expected_ref}"
+        assert "digest" in finding.recommendation.lower()
+
+
+def test_github_actions_scanner_flags_malformed_docker_digests(tmp_path):
+    """Malformed, short, uppercase, or non-hex Docker digests are flagged."""
+    from shieldmyrepo.scanners.github_actions import GitHubActionsScanner
+
+    valid_hex = "a1b2c3d4" * 8
+    git_sha = "1234567890abcdef" * 2 + "12345678"
+
+    invalid_refs = [
+        "docker://alpine@sha256:short",
+        f"docker://alpine@sha256:{'z' * 64}",
+        f"docker://alpine@sha256:{valid_hex[:-1]}",
+        f"docker://alpine@sha256:{valid_hex}0",
+        f"docker://alpine@SHA256:{valid_hex}",
+        f"docker://alpine@sha256:{valid_hex.upper()}",
+        f"docker://alpine@{git_sha}",
+        f"docker://alpine@md5:{'a' * 32}",
+        f"docker://@sha256:{valid_hex}",
+        f"docker://alpine:@sha256:{valid_hex}",
+        f"docker://alpine@foo@sha256:{valid_hex}",
+        f"docker://alpine@sha256:{valid_hex}#notacomment",
+        f"docker://ghcr.io//image@sha256:{valid_hex}",
+        f"docker://alpine:1:2@sha256:{valid_hex}",
+        f"docker://my image@sha256:{valid_hex}",
+        "docker://",
+    ]
+
+    steps = "\n".join(
+        f'      - uses: "{ref}"' if " " in ref else f"      - uses: {ref}"
+        for ref in invalid_refs
+    )
+    workflows_dir = tmp_path / ".github" / "workflows"
+    workflows_dir.mkdir(parents=True)
+    (workflows_dir / "bad-digests.yml").write_text(
+        "name: Bad Digests\n"
+        "on: [push]\n"
+        "permissions: read-all\n"
+        "jobs:\n"
+        "  run:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        f"{steps}\n",
+        encoding="utf-8",
+    )
+
+    scanner = GitHubActionsScanner()
+    findings = scanner.scan(str(tmp_path))
+
+    assert [f.message for f in findings] == [
+        f"Unpinned action: {ref}" for ref in invalid_refs
+    ]
+
+
+def test_github_actions_scanner_flags_unpinned_github_actions(tmp_path):
+    """Regular tag-pinned GitHub actions remain flagged while SHAs pass."""
+    from shieldmyrepo.scanners.github_actions import GitHubActionsScanner
+
+    git_sha = "a5ac7e51b41094c92402da3b24376905380afc29"
+
+    workflows_dir = tmp_path / ".github" / "workflows"
+    workflows_dir.mkdir(parents=True)
+    (workflows_dir / "actions.yml").write_text(
+        "name: Actions\n"
+        "on: [push]\n"
+        "permissions: read-all\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "      - uses: 'actions/setup-node@v4'\n"
+        "      - uses: actions/cache@abc1234\n"
+        f"      - uses: actions/checkout@{git_sha} # v4.1.6\n"
+        "      - uses: ./my-local-action\n",
+        encoding="utf-8",
+    )
+
+    scanner = GitHubActionsScanner()
+    findings = scanner.scan(str(tmp_path))
+
+    assert [f.message for f in findings] == [
+        "Unpinned action: actions/checkout@v4",
+        "Unpinned action: actions/setup-node@v4",
+        "Unpinned action: actions/cache@abc1234",
+    ]
