@@ -14,6 +14,15 @@ import yaml
 
 from shieldmyrepo.scanner_registry import Finding, ScannerBase, Severity
 
+_USES_LINE_RE = re.compile(
+    r"""^\s*(?:-\s+)?uses:\s*(?:"([^"]*)"|'([^']*)'|([^#\s]\S*))"""
+    r"""(?:\s+#.*|\s*)$"""
+)
+_COMMIT_SHA_RE = re.compile(r"^[a-f0-9]{40}$")
+_DOCKER_DIGEST_RE = re.compile(
+    r"^(?:sha256:[a-f0-9]{64}|sha512:[a-f0-9]{128})$"
+)
+
 
 class GitHubActionsScanner(ScannerBase):
     """Audits GitHub Actions workflows for security misconfigurations."""
@@ -85,31 +94,92 @@ class GitHubActionsScanner(ScannerBase):
 
         return findings
 
-    def _check_unpinned_actions(self, content: str, rel_path: str) -> List[Finding]:
-        """Check for actions using tags instead of SHA pinning."""
+    @staticmethod
+    def _is_pinned_docker_action(uses_ref: str) -> bool:
+        """Return True if a docker:// reference is pinned to a valid digest."""
+        image_ref: str = uses_ref[len("docker://"):]
+        image_part, sep, digest = image_ref.partition("@")
+        if not sep or not image_part:
+            return False
+
+        if re.search(r"\s", image_part):
+            return False
+        if image_part.startswith((":", "/")) or image_part.endswith(
+            (":", "/")
+        ):
+            return False
+
+        segments: List[str] = image_part.split("/")
+        if any(not seg for seg in segments):
+            return False
+
+        last_segment: str = segments[-1]
+        if ":" in last_segment:
+            name_part, _, tag_part = last_segment.partition(":")
+            if not name_part or not tag_part or ":" in tag_part:
+                return False
+
+        return bool(_DOCKER_DIGEST_RE.match(digest))
+
+    def _check_unpinned_actions(
+        self, content: str, rel_path: str
+    ) -> List[Finding]:
+        """Check for actions using tags instead of SHA/digest pinning."""
         findings: List[Finding] = []
 
-        for line_num, line in enumerate(content.split("\n"), 1):
-            match = re.search(r"uses:\s*([^@\s]+)@([^\s#]+)", line)
-            if match:
-                action: str = match.group(1)
-                ref: str = match.group(2)
+        for line_num, raw_line in enumerate(content.split("\n"), 1):
+            line: str = raw_line.rstrip("\r")
+            match = _USES_LINE_RE.match(line)
+            if not match:
+                continue
 
-                # Skip if it's a SHA (40 hex chars)
-                if re.match(r"^[a-f0-9]{40}$", ref):
-                    continue
+            uses_ref: str = next(g for g in match.groups() if g is not None)
+            if not uses_ref:
+                continue
 
-                # Skip local actions
-                if action.startswith("./"):
+            # Skip local actions
+            if uses_ref.startswith("./"):
+                continue
+
+            # Handle docker:// references separately from GitHub action refs
+            if uses_ref.lower().startswith("docker://"):
+                if self._is_pinned_docker_action(uses_ref):
                     continue
 
                 findings.append(Finding(
                     severity=Severity.MEDIUM,
-                    message=f"Unpinned action: {action}@{ref}",
+                    message=f"Unpinned action: {uses_ref}",
                     file=rel_path,
                     line=line_num,
-                    recommendation=f"Pin {action} to a full SHA hash instead of tag '{ref}' to prevent supply chain attacks.",
+                    recommendation=(
+                        f"Pin {uses_ref} to an immutable image digest "
+                        "(e.g., docker://image@sha256:<64-hex-chars>) "
+                        "to prevent supply chain attacks."
+                    ),
                 ))
+                continue
+
+            if "@" not in uses_ref:
+                continue
+
+            action, ref = uses_ref.split("@", 1)
+            if not action or not ref:
+                continue
+
+            # Skip if it's a SHA (40 hex chars)
+            if _COMMIT_SHA_RE.match(ref):
+                continue
+
+            findings.append(Finding(
+                severity=Severity.MEDIUM,
+                message=f"Unpinned action: {action}@{ref}",
+                file=rel_path,
+                line=line_num,
+                recommendation=(
+                    f"Pin {action} to a full SHA hash instead of tag '{ref}' "
+                    "to prevent supply chain attacks."
+                ),
+            ))
 
         return findings
 
